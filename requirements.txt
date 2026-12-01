@@ -1,0 +1,2 @@
+# Runtime dependency (market_data only; order_executor uses the standard library alone).
+websockets==17.4

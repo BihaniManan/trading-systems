@@ -1,4 +1,4 @@
-"""Checks the exchange's CSV log against the rate limit. Used by the demo and the tests."""
+"""REPORTING — checks the exchange's CSV log against the rate limit. Used by demo.py and tests."""
 
 import csv
 from collections import Counter

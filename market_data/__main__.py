@@ -1,4 +1,4 @@
-"""Command-line entry point.
+"""COMMAND LINE — parses arguments, builds the config, starts the app. No logic here.
 
     python -m market_data publisher   # local exchange feed on ws://127.0.0.1:8765
     python -m market_data consumer    # ingest, distribute to strategies, write candles
@@ -15,8 +15,9 @@ import signal
 from datetime import timedelta
 from pathlib import Path
 
-from market_data.pipeline import MarketDataPipeline, PipelineConfig
-from market_data.publisher.server import FaultConfig, FeedPublisher
+from market_data.app import MarketDataApp
+from market_data.config import MarketDataConfig
+from market_data.publisher.feed_server import FaultConfig, FeedPublisher
 from market_data.publisher.tick_generator import DEFAULT_PRICES, ExchangeClock, TickGenerator
 from market_data.strategies.moving_average import MovingAverageCrossStrategy
 
@@ -79,25 +80,25 @@ def build_publisher(args: argparse.Namespace) -> FeedPublisher:
     )
 
 
-def build_pipeline(args: argparse.Namespace, url: str) -> MarketDataPipeline:
+def build_app(args: argparse.Namespace, url: str) -> MarketDataApp:
     instruments = [s.strip().upper() for s in args.instruments.split(",") if s.strip()]
     strategies = [
         # Two strategies with overlapping interests share one upstream connection.
         MovingAverageCrossStrategy("sma-fast", instruments[:2], window=10),
         MovingAverageCrossStrategy("sma-slow", instruments[1:], window=50),
     ]
-    config = PipelineConfig(
+    config = MarketDataConfig(
         feed_url=url,
-        candle_instruments=instruments,
+        candle_instruments=tuple(instruments),
         output_path=args.output,
         allowed_lateness=timedelta(milliseconds=args.lateness_ms),
     )
-    return MarketDataPipeline(config, strategies)
+    return MarketDataApp(config, strategies)
 
 
 def stop_on_signals(stop: asyncio.Event) -> None:
     """SIGINT/SIGTERM set `stop`. Windows has no loop signal handlers; there Ctrl+C
-    cancels the main task instead, and the pipeline's `finally` still runs."""
+    cancels the main task instead, and the app's `finally` still runs."""
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError, RuntimeError):
@@ -111,7 +112,7 @@ async def run_publisher(args: argparse.Namespace) -> None:
 async def run_consumer(args: argparse.Namespace) -> None:
     stop = asyncio.Event()
     stop_on_signals(stop)
-    await build_pipeline(args, args.url).run(stop)
+    await build_app(args, args.url).run(stop)
 
 
 async def run_demo(args: argparse.Namespace) -> None:
@@ -124,7 +125,7 @@ async def run_demo(args: argparse.Namespace) -> None:
     if args.duration > 0:
         asyncio.get_running_loop().call_later(args.duration, stop.set)
     try:
-        await build_pipeline(args, f"ws://127.0.0.1:{publisher.port}").run(stop)
+        await build_app(args, f"ws://127.0.0.1:{publisher.port}").run(stop)
     finally:
         publisher_task.cancel()
 

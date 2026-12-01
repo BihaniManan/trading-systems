@@ -18,12 +18,14 @@ no databases, no external services and no API keys.
 1. [Requirements and setup](#1-requirements-and-setup)
 2. [Running the modules](#2-running-the-modules)
 3. [Running the tests](#3-running-the-tests)
-4. [Market data module: how it works](#4-market-data-module)
-5. [Order executor module: how it works](#5-order-executor-module)
-6. [Interpretations and assumptions](#6-interpretations-and-assumptions)
-7. [Design decisions](#7-design-decisions)
-8. [Performance considerations](#8-performance-considerations)
-9. [Project layout](#9-project-layout)
+4. [Architecture: layers](#4-architecture-layers)
+5. [Market data module: how it works](#5-market-data-module)
+6. [Order executor module: how it works](#6-order-executor-module)
+7. [Interpretations and assumptions](#7-interpretations-and-assumptions)
+8. [Design decisions](#8-design-decisions)
+9. [Performance considerations](#9-performance-considerations)
+10. [How to scale](#10-how-to-scale)
+11. [Project layout](#11-project-layout)
 
 ---
 
@@ -85,7 +87,7 @@ Example output (`demo --duration 10 --seed 3`, some lines omitted):
 09:31:55 INFO    publisher: dropping 1 client(s) (fault injection)
 09:31:55 INFO    connected to ws://127.0.0.1:54646, subscribed to ['HDFCBANK', 'INFY', 'RELIANCE', 'TCS']
 09:31:55 INFO    CANDLE INFY      04:05  O 1525.8    H 1526.95   L 1524.95   C 1526.9    V 3928    trades 13
-09:31:57 INFO    shutdown: writing 4 open (possibly partial) candle(s)
+09:31:57 INFO    shutdown: saving 4 open (possibly partial) candle(s)
 09:31:57 INFO    CANDLE INFY      04:06  O 1526.95   H 1528.2    L 1526.05   C 1527.2    V 3944    trades 13
 09:31:57 INFO    FINAL received=473 invalid=1 duplicates=10 late=0 candles=24 connections=2 | sma-fast: 221 seen/0 dropped, sma-slow: 352 seen/0 dropped
 ```
@@ -153,51 +155,78 @@ pytest tests/order_executor
 | **Market data end to end** | Real WebSocket, publisher with all faults on and forced disconnects: the consumer reconnects, handles every fault, feeds the strategies, writes valid candles (each instrument-minute once, low ≤ open/close ≤ high), and shuts down cleanly. |
 | **Rate limiter** | The 11th action waits for the next window; 57 concurrent callers can't bypass the limit and are served FIFO with no idle windows; the limit holds in real time under concurrent load. |
 | **Executor** | 6 concurrent producers sending mixed actions share one limit (checked from the exchange CSV); one order's actions stay in submission order; cancelling an unsent order withdraws it at no cost; invalid actions are rejected locally; a slow exchange doesn't slow dispatching; close drains the queue then refuses new work. |
+| **Layering** | `tests/test_layering.py` reads every file's imports: no layer imports a layer above it, and the two modules never import each other. |
 
 ---
 
-## 4. Market data module
+## 4. Architecture: layers
 
-### Flow
+Both modules use the **same layers**, in folders of the same names. Each file starts
+with a header saying which layer it is in, what calls it, and what it calls, so the flow
+can be followed file by file.
+
+| Layer | Market data | Order executor | Job |
+|---|---|---|---|
+| **[1] Entry** | `transport/` | `api/` | Receives input (raw WebSocket messages / producer calls). No business logic. Plays the part of HTTP routes. |
+| **[2] Handlers** | `handlers/` | `handlers/` | Validate input; reject bad input early; map it to domain objects. |
+| **[3] Services** | `services/` | `services/` | Business logic. No I/O of their own. |
+| **[4] Repositories / gateways** | `repositories/` | `repositories/`, `gateways/` | The only code that touches files or the outside world. Each sits behind a small interface. |
+| Mappers | `mappers/` | `mappers/` | Every conversion between layers, in one place. |
+| Domain | `domain/` | `domain/` | Data classes and errors. Depends on nothing. |
+| Wiring | `app.py` | `app.py` | **The only place that connects the layers.** Builds them bottom-up and owns startup and shutdown. |
+| Settings / CLI | `config.py`, `__main__.py` | `config.py`, `__main__.py`, `demo.py` | No logic. |
+
+**Rule:** a layer may call the layer below it, never the one above. This is enforced by
+`tests/test_layering.py`, which reads every file's imports and fails the build if an arrow
+points the wrong way (for example, a repository importing a service).
+
+---
+
+## 5. Market data module
+
+### Flow of one message
 ```
-  Local publisher (publisher/)                       one WebSocket connection
-  random-walk ticks + fault injection  ─────────────────────────────────────────┐
-                                                                                ▼
-  FeedClient            transport   connect, subscribe to the union of instruments,
-  (ingestion/)                      reconnect with exponential backoff + jitter
-      │ raw message (synchronous callback: no awaits on the hot path)
-      ▼
-  parse_tick            handler     JSON -> validated Tick (Decimal price, UTC time)  ── invalid: counted
-      ▼
-  DuplicateFilter       service     exact replay?                                     ── duplicate: counted
-      ├──────────────▶  TickBus     fan-out to each subscribed strategy's bounded queue
-      │                   ├─▶ strategy task "sma-fast" (INFY, TCS)
-      │                   └─▶ strategy task "sma-slow" (TCS, RELIANCE, HDFCBANK)
-      ▼
-  CandleAggregator      service     1-minute OHLC on exchange time, event-time watermark
-      │ completed candles
-      ▼
-  candle queue ──▶ CandleCsvWriter  repository   append + flush (file I/O in a worker thread)
+ publisher/feed_server.py            local exchange feed (separate system: shares only the wire format)
+        │ WebSocket
+        ▼
+ [1] transport/feed_client.py        FeedClient.run()         one connection; reconnects with backoff + jitter
+        │ raw text
+        ▼
+ [2] handlers/tick_handler.py        TickHandler.handle()     decode JSON, validate fields ── invalid: counted, dropped
+        │ mappers/tick_mapper.py      dict -> Tick
+        ▼
+ [3] services/market_data_service.py MarketDataService.process()
+        ├─ services/duplicate_filter.py   is_duplicate()   ── duplicate: counted, dropped
+        ├─ services/tick_distributor.py   publish()        ──▶ strategies/ (own task + own bounded queue each)
+        └─ services/candle_aggregator.py  add()            ──▶ completed candles
+        ▼
+ [4] repositories/candle_repository.py  save()            queued; written to CSV in a worker thread
+        │ mappers/candle_mapper.py      Candle -> CSV row
+        ▼
+ output/candles.csv
 ```
+Steps [1] to [3] are synchronous and never await, so reading the socket is never held up.
+The only slow work, writing to disk, happens in the repository's background task.
 
 ### Component responsibilities
 
-| Component | File | Responsibility |
-|---|---|---|
-| `FeedPublisher`, `TickGenerator`, `ExchangeClock` | `publisher/` | Local WebSocket feed in the brief's format; per-client subscriptions; fault injection; adjustable exchange clock |
-| `FeedClient` | `ingestion/feed_client.py` | The single upstream connection and its reconnect policy |
-| `parse_tick` | `ingestion/tick_parser.py` | Validation and mapping from wire format to `Tick` |
-| `DuplicateFilter` | `ingestion/duplicate_filter.py` | Drops replays, with memory bounded by exchange time |
-| `TickBus`, `Subscription` | `distribution/tick_bus.py` | Instrument-indexed fan-out, per-strategy bounded queues, drop-oldest backpressure |
-| `Strategy`, `run_strategy` | `strategies/base.py` | Strategy contract; one isolated task per strategy |
-| `MovingAverageCrossStrategy` | `strategies/moving_average.py` | Sample strategy (O(1) SMA crossover logger) |
-| `CandleAggregator` | `candles/aggregator.py` | Pure, synchronous candle logic and watermark |
-| `CandleCsvWriter` | `storage/candle_csv_writer.py` | CSV schema, append, flush, fsync on close |
-| `MarketDataPipeline` | `pipeline.py` | Wires everything together and owns startup and shutdown order |
+| Layer | File | Class / function | Responsibility |
+|---|---|---|---|
+| [1] | `transport/feed_client.py` | `FeedClient` | The single upstream connection; subscribe; reconnect policy |
+| [2] | `handlers/tick_handler.py` | `TickHandler`, `decode`, `validate` | Reject invalid messages; turn valid ones into `Tick` |
+| [3] | `services/market_data_service.py` | `MarketDataService` | The flow for one tick: dedup → distribute → aggregate → save |
+| [3] | `services/duplicate_filter.py` | `DuplicateFilter` | Drop replays; memory bounded by exchange time |
+| [3] | `services/tick_distributor.py` | `TickDistributor`, `Subscription` | Instrument-indexed fan-out; per-strategy bounded queues; drop-oldest |
+| [3] | `services/candle_aggregator.py` | `CandleAggregator` | One-minute OHLC; event-time watermark |
+| [4] | `repositories/candle_repository.py` | `CandleRepository` (interface), `CsvCandleRepository` | CSV schema, append, flush, fsync on close |
+| — | `mappers/` | `tick_mapper`, `candle_mapper` | dict → `Tick`; `Candle` → CSV row |
+| — | `strategies/` | `Strategy`, `MovingAverageCrossStrategy` | Subscribers: one task per strategy; sample SMA strategy |
+| — | `publisher/` | `FeedPublisher`, `TickGenerator`, `ExchangeClock` | Local WebSocket feed with fault injection |
+| wiring | `app.py` | `MarketDataApp` | Builds the layers; startup and shutdown order |
 
 ### Tick handling rules
 Invalid, duplicate, out-of-order and boundary ticks follow the rules in
-[Interpretations and assumptions](#6-interpretations-and-assumptions).
+[Interpretations and assumptions](#7-interpretations-and-assumptions).
 
 ### When is a candle complete?
 Using the consumer's clock would break the "exchange timestamps" rule, and closing a minute
@@ -213,10 +242,10 @@ The watermark is shared across instruments because they share one exchange clock
 quiet instrument's candle still closes on time, driven by the others' ticks. On shutdown the
 remaining open candles are written too; the last one may be partial, and the log says so.
 
-### Graceful shutdown (Ctrl+C / SIGTERM)
-1. Stop the feed, so no new ticks arrive.
-2. Flush open candles from the aggregator into the writer queue.
-3. The writer drains the queue, then flushes, fsyncs and closes the file.
+### Graceful shutdown (Ctrl+C / SIGTERM), in `app.py`
+1. Stop the transport, so no new ticks arrive.
+2. `service.flush()` saves the still-open candles.
+3. `repository.close()` drains its queue, then flushes, fsyncs and closes the file.
 4. Stop the strategy tasks.
 
 On Windows, where `asyncio` has no signal handlers, Ctrl+C cancels the main task and the
@@ -224,31 +253,53 @@ same `finally` block runs.
 
 ---
 
-## 5. Order executor module
+## 6. Order executor module
 
-### Flow
+### Flow of one action
 ```
- producer 1 ─┐  place / modify / cancel     OrderBook         one FIFO queue        ONE dispatcher
- producer 2 ─┼──────────────────────────▶  validate state ──▶ (bounded:     ──▶  limiter.acquire()  (waits for a permit)
- producer N ─┘  returns a future at once   reject locally     backpressure)      exchange.send()    (immediately, no await)
-                                           or withdraw                            ack -> producer's future
+ producer (demo.py)
+        │ executor.place("ord-1", "INFY", BUY, 10, 1500)
+        ▼
+ [1] api/order_executor.py           OrderExecutor.place()      packs a PlaceRequest; nothing else
+        │ domain/requests.py PlaceRequest
+        ▼
+ [2] handlers/order_handler.py       OrderHandler.place()       validate fields; check order state ── invalid: error, costs nothing
+        ├─ [4] repositories/order_repository.py   add / get_state / set_state
+        │ mappers/action_mapper.py   request -> OrderAction
+        ▼
+ [3] services/dispatch_service.py    DispatchService.submit()   bounded FIFO queue; returns a future at once
+        │   dispatcher loop (one task):
+        │     services/rate_limiter.py   acquire()   wait for a permit (10 per rolling second)
+        ▼     then immediately, no await in between:
+ gateways/simulated_exchange.py      SimulatedExchange.send()   records the action, acks after latency
+        ▼
+ [4] repositories/action_log_repository.py   record()          one CSV row per action
+        ▼
+ output/exchange_actions.csv
 ```
 
 ### Component responsibilities
 
-| Component | File | Responsibility |
-|---|---|---|
-| `SlidingWindowRateLimiter` | `rate_limiter.py` | Strict "at most N in any rolling window" permits; fair FIFO; exact sleeps |
-| `OrderExecutor` | `executor.py` | Public API, the queue, the single dispatcher, lifecycle (`start` / `close`) |
-| `OrderBook` | `order_book.py` | Order states; rejects impossible actions locally; withdraws unsent orders |
-| `SimulatedExchange` | `exchange.py` | Records each received action and its timestamp to CSV; simulated ack latency |
-| `verification` | `verification.py` | Busiest-rolling-window check over the exchange log |
-| demo | `__main__.py` | Concurrent producers plus a summary checked against the exchange CSV |
+| Layer | File | Class / function | Responsibility |
+|---|---|---|---|
+| [1] | `api/order_executor.py` | `OrderExecutor` | Public methods `place` / `modify` / `cancel`, `start` / `close` |
+| [2] | `handlers/order_handler.py` | `OrderHandler` | Field validation; order-state rules; withdraw an unsent order on cancel |
+| [3] | `services/dispatch_service.py` | `DispatchService` | The queue and the single dispatcher; permit → send; resolves results |
+| [3] | `services/rate_limiter.py` | `SlidingWindowRateLimiter` | Strict "at most N in any rolling window"; fair FIFO; exact sleeps |
+| [4] | `repositories/order_repository.py` | `OrderRepository` | Current state of each order |
+| [4] | `repositories/action_log_repository.py` | `CsvActionLogRepository` | CSV log of every received action |
+| gateway | `gateways/exchange_gateway.py` | `ExchangeGateway` (interface) | What the dispatcher needs from an exchange |
+| gateway | `gateways/simulated_exchange.py` | `SimulatedExchange` | Records each action and its timestamp; simulated ack latency |
+| — | `domain/requests.py`, `mappers/action_mapper.py` | requests, `to_action`, `to_csv_row` | Request objects; request → action; action → CSV row |
+| wiring | `app.py` | `build_executor(config)` | Builds the layers bottom-up |
+| — | `demo.py`, `verification.py` | | Concurrent producers; rolling-window check of the CSV |
 
 ### Using it
 ```python
-async with OrderExecutor(SimulatedExchange(Path("out.csv")),
-                         SlidingWindowRateLimiter(limit=10, window_s=1.002)) as executor:
+from order_executor.app import build_executor
+from order_executor.config import ExecutorConfig
+
+async with build_executor(ExecutorConfig()) as executor:
     placed = await executor.place("ord-1", "INFY", Side.BUY, quantity=10, price=Decimal("1500"))
     modified = await executor.modify("ord-1", price=Decimal("1499.5"))
     result = await placed                # ActionResult(outcome=SENT, queued_for_s=...)
@@ -259,12 +310,13 @@ the queue is full.
 
 ### Order states (local)
 ```
-PENDING_NEW ──PLACE dispatched──▶ LIVE ──cancel──▶ CANCEL_PENDING ──CANCEL dispatched──▶ CANCELLED
-     │                                                                                     ▲
-     └──────── cancel while the PLACE is still queued: withdraw everything locally ────────┘
+PENDING_NEW ──PLACE sent──▶ LIVE ──cancel──▶ CANCEL_PENDING ──CANCEL sent──▶ CANCELLED
+     │                                                                          ▲
+     └────── cancel while the PLACE is still queued: withdraw everything locally ┘
 ```
-* Modifying or cancelling an unknown order, reusing an order id, or acting on a cancelled
-  order fails **immediately**, before it is queued, so it never costs rate-limit budget.
+* Bad fields, a reused order id, or modifying or cancelling an unknown or cancelled order
+  fail **immediately** in the handler, before anything is queued, so they never cost
+  rate-limit budget.
 * **Cancel before send:** if the PLACE is still waiting in our queue, the order never needs to
   reach the exchange. The PLACE, any queued MODIFYs and the CANCEL are all dropped (outcomes
   `WITHDRAWN` / `CANCELLED_LOCALLY`). That saves at least 2 actions exactly when the queue is
@@ -272,7 +324,7 @@ PENDING_NEW ──PLACE dispatched──▶ LIVE ──cancel──▶ CANCEL_PE
 
 ---
 
-## 6. Interpretations and assumptions
+## 7. Interpretations and assumptions
 
 Where the brief leaves room for interpretation, these are the decisions taken:
 
@@ -303,7 +355,7 @@ Where the brief leaves room for interpretation, these are the decisions taken:
 
 ---
 
-## 7. Design decisions
+## 8. Design decisions
 
 ### Market data
 * **asyncio, one thread.** The work is I/O-bound (a socket and a file). A single event loop
@@ -370,14 +422,14 @@ Where the brief leaves room for interpretation, these are the decisions taken:
 
 ---
 
-## 8. Performance considerations
+## 9. Performance considerations
 
 * **Market data hot path:** parsing, deduplication (a set lookup plus a heap push), routing (a
   dict lookup) and candle update are each O(1); fan-out is O(subscribers of that instrument)
   with no copying. Measured on a laptop (Apple Silicon, Python 3.12): the full per-message path
   (parse → dedup → fan-out to 2 strategies → candle update) costs about **4 µs**, roughly
-  **250,000 messages/s** on one core, far above any single instrument feed. (Benchmark: 100,000
-  generated ticks fed straight into `MarketDataPipeline.handle_message`.)
+  **235,000 messages/s** on one core, far above any single instrument feed. (Benchmark: 100,000
+  generated ticks fed straight into `TickHandler.handle`.)
 * **Memory is bounded everywhere:** per-strategy queues (capacity), the dedup set (time-based
   expiry), open candles (only minutes inside the lateness window), the candle queue (at most
   one batch per instrument per minute), and the executor queue (capacity).
@@ -385,37 +437,60 @@ Where the brief leaves room for interpretation, these are the decisions taken:
   each batch is flushed, and the file is fsync'ed once at close rather than per row.
 * **Order executor throughput** equals the limit: 150 actions take 14.15 s against a
   theoretical minimum of 14.0 s. The limiter is O(1) per permit; dispatch is O(1) per action.
-* **Possible extensions** (not needed at this scale):
-  * shard the bus across processes if one core is ever saturated;
-  * let cancels jump ahead of new placements when the queue is long;
-  * for several executor processes sharing one exchange key, move the limiter's log to a
-    shared store with an atomic check-and-add.
+* Ways to scale beyond one process are listed in [How to scale](#10-how-to-scale).
 
 ---
 
-## 9. Project layout
+## 10. How to scale
+
+Because each external dependency sits behind one class in one layer, scaling means
+replacing that class and changing one line in `app.py`:
+
+| Need | Change | Untouched |
+|---|---|---|
+| Consume from Kafka / a vendor feed instead of WebSocket | new class in `market_data/transport/` | handlers, services, repositories |
+| Store candles in SQLite / Parquet / a database | new class implementing `CandleRepository` | everything above it |
+| More or heavier strategies | add a `Strategy`; or run strategies in other processes and make `TickDistributor` publish to a message bus | transport, handler, candles |
+| Trade on a real exchange | new class implementing `ExchangeGateway` (`open` / `send` / `close`) | API, handler, dispatcher, limiter |
+| Several executor processes sharing one exchange key | move the limiter's log of permit times to a shared store with an atomic check-and-add (e.g. a Redis Lua script); the `acquire()` interface stays the same | everything else |
+| Survive restarts | back `OrderRepository` with SQLite | handler, dispatcher |
+| Expose the executor over HTTP | put a thin web layer on top of `api/order_executor.py` | everything below it |
+| Cancels before new orders when busy | priority queue inside `DispatchService` | API, handler, limiter |
+
+---
+
+## 11. Project layout
 ```
 market_data/
   __main__.py              CLI: publisher | consumer | demo
-  domain.py                Tick, Candle, interval_start
-  pipeline.py              composition root and lifecycle
-  publisher/               tick_generator.py, server.py (local feed + fault injection)
-  ingestion/               feed_client.py, tick_parser.py, duplicate_filter.py
-  distribution/            tick_bus.py
-  candles/                 aggregator.py
-  storage/                 candle_csv_writer.py
-  strategies/              base.py, moving_average.py
+  config.py                MarketDataConfig
+  app.py                   wiring: builds the layers, startup and shutdown
+  transport/     [1]       feed_client.py
+  handlers/      [2]       tick_handler.py
+  services/      [3]       market_data_service.py, duplicate_filter.py,
+                           tick_distributor.py, candle_aggregator.py
+  repositories/  [4]       candle_repository.py
+  mappers/                 tick_mapper.py, candle_mapper.py
+  domain/                  models.py, errors.py
+  strategies/              base.py, moving_average.py         (subscribers)
+  publisher/               feed_server.py, tick_generator.py  (local exchange feed)
 order_executor/
-  __main__.py              demo with concurrent producers
-  domain.py                actions, outcomes, errors
-  rate_limiter.py          sliding-window log limiter
-  order_book.py            local order states
-  executor.py              queue + dispatcher
-  exchange.py              simulated exchange (CSV log)
-  verification.py          rolling-window check
+  __main__.py              CLI
+  config.py                ExecutorConfig
+  app.py                   wiring: build_executor()
+  demo.py                  concurrent producers + report
+  verification.py          rolling-window check of the exchange CSV
+  api/           [1]       order_executor.py
+  handlers/      [2]       order_handler.py
+  services/      [3]       dispatch_service.py, rate_limiter.py
+  repositories/  [4]       order_repository.py, action_log_repository.py
+  gateways/                exchange_gateway.py (interface), simulated_exchange.py
+  mappers/                 action_mapper.py
+  domain/                  models.py, requests.py, errors.py
 tests/
-  market_data/             parser, aggregator, bus, dedup, CSV, end to end
-  order_executor/          limiter, executor
+  market_data/             handler, aggregator, distributor + dedup, repository, end to end
+  order_executor/          rate limiter, executor
+  test_layering.py         enforces the layer rules
 requirements.txt           runtime (pinned)
 requirements-dev.txt       + pytest (pinned)
 ```

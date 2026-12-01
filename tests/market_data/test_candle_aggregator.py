@@ -1,7 +1,7 @@
 from datetime import timedelta
 from decimal import Decimal
 
-from market_data.candles.aggregator import CandleAggregator
+from market_data.services.candle_aggregator import CandleAggregator
 from tests.market_data.helpers import T0, tick
 
 

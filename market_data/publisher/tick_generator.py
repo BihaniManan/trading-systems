@@ -1,4 +1,4 @@
-"""Produces realistic-looking ticks for the local publisher."""
+"""LOCAL PUBLISHER — produces realistic-looking ticks (random walk on NSE price steps)."""
 
 import random
 import time

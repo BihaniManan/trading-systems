@@ -1,8 +1,14 @@
+"""SUBSCRIBERS — strategies consume ticks from the distributor; they are not a layer.
+
+Started by: app.py (one task per strategy)
+Reads from: services/tick_distributor.py (the strategy's own Subscription)
+"""
+
 import logging
 from abc import ABC, abstractmethod
 
-from market_data.distribution.tick_bus import Subscription
-from market_data.domain import Tick
+from market_data.domain.models import Tick
+from market_data.services.tick_distributor import Subscription
 
 logger = logging.getLogger(__name__)
 

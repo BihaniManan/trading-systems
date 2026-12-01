@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-from market_data.domain import Tick
+from market_data.domain.models import Tick
 
 T0 = datetime(2026, 11, 17, 9, 15, tzinfo=UTC)
 

@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from order_executor.rate_limiter import SlidingWindowRateLimiter
+from order_executor.services.rate_limiter import SlidingWindowRateLimiter
 from order_executor.verification import max_in_any_window
 
 

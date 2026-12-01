@@ -9,26 +9,27 @@ from decimal import Decimal
 
 import pytest
 
-from order_executor.domain import (
-    ActionOutcome,
+from order_executor.app import build_executor
+from order_executor.config import ExecutorConfig
+from order_executor.domain.errors import (
     DuplicateOrderError,
     ExecutorClosedError,
+    InvalidRequestError,
     OrderClosedError,
-    Side,
     UnknownOrderError,
 )
-from order_executor.exchange import FIELDS, SimulatedExchange
-from order_executor.executor import OrderExecutor
-from order_executor.rate_limiter import SlidingWindowRateLimiter
+from order_executor.domain.models import ActionOutcome, Side
+from order_executor.mappers.action_mapper import CSV_HEADER
 from order_executor.verification import max_in_any_window, read_log
 
 LIMIT, WINDOW = 10, 0.2
 
 
-def make_executor(tmp_path, latency=(0.0, 0.0)) -> OrderExecutor:
-    exchange = SimulatedExchange(tmp_path / "exchange.csv", latency_s=latency, seed=1)
-    limiter = SlidingWindowRateLimiter(LIMIT, WINDOW + 0.002)
-    return OrderExecutor(exchange, limiter)
+def make_executor(tmp_path, latency=(0.0, 0.0)):
+    return build_executor(ExecutorConfig(
+        limit=LIMIT, window_s=WINDOW, exchange_log_path=tmp_path / "exchange.csv",
+        ack_latency_s=latency, seed=1,
+    ))
 
 
 def log_rows(tmp_path):
@@ -122,6 +123,12 @@ def test_invalid_actions_are_rejected_locally_and_cost_nothing(tmp_path):
                 await executor.cancel("A")
             with pytest.raises(OrderClosedError):
                 await executor.modify("A", quantity=5)
+            with pytest.raises(InvalidRequestError):
+                await executor.place("B", "INFY", Side.BUY, quantity=0)
+            with pytest.raises(InvalidRequestError):
+                await executor.place("C", "INFY", Side.BUY, quantity=1, price=Decimal("-1"))
+            with pytest.raises(InvalidRequestError):
+                await executor.modify("A")  # nothing to change
 
     asyncio.run(scenario())
 
@@ -159,5 +166,5 @@ def test_close_sends_everything_already_queued_then_refuses_new_work(tmp_path):
 
     assert all(f.result().outcome is ActionOutcome.SENT for f in futures)
     rows = (tmp_path / "exchange.csv").read_text().splitlines()
-    assert rows[0] == ",".join(FIELDS)
+    assert rows[0] == ",".join(CSV_HEADER)
     assert len(rows) == 26

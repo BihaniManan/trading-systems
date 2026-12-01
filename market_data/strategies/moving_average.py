@@ -1,8 +1,10 @@
+"""SUBSCRIBER — sample strategy (see the class docstring)."""
+
 import logging
 from collections import deque
 from decimal import Decimal
 
-from market_data.domain import Tick
+from market_data.domain.models import Tick
 from market_data.strategies.base import Strategy
 
 logger = logging.getLogger(__name__)
